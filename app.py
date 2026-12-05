@@ -44,6 +44,7 @@ _ALLOWED_ORIGINS = {
     # production too: a browser sets the Origin header truthfully from the
     # page's real origin, so an attacker's script cannot forge this value
     # to spoof a request as coming from localhost.
+    "http://localhost",
     f"http://localhost:{_PORT}",
 }
 

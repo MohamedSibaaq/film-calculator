@@ -106,18 +106,43 @@ jobs:
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           exit-code: '1'
           cache: 'false'
-      - name: Smoke test production container
+      - name: Start production container and wait for health
         env:
           IMAGE: film-calculator:ci
           DOMAIN: localhost
           PORT: '5000'
+        run: docker compose -p film-calculator -f deployment/compose.production.yml up -d --wait --wait-timeout 120 --pull never
+      - name: Validate deployed HTTP endpoints and headers
         run: |
-          docker compose -p film-calculator -f deployment/compose.production.yml up -d --wait --wait-timeout 120 --pull never
-          curl --fail --silent http://127.0.0.1:5000/ > /dev/null
-          curl --fail --silent http://127.0.0.1:5000/api/config | python3 -c 'import json,sys; assert set(json.load(sys.stdin)) == {"site", "app", "film_formats", "film_brands"}'
-          curl --silent --head http://127.0.0.1:5000/ | grep -qi 'X-Content-Type-Options: nosniff'
-          test "$(docker compose -p film-calculator -f deployment/compose.production.yml exec -T film-calculator id -u)" != '0'
-          docker compose -p film-calculator -f deployment/compose.production.yml exec -T film-calculator test ! -w /app/config.yaml
+          python3 - <<'PYTHON'
+          import json
+          from urllib.request import Request, urlopen
+
+          base = "http://127.0.0.1:5000"
+          with urlopen(base + "/", timeout=10) as response:
+              assert response.status == 200, "Homepage did not return HTTP 200"
+          print("PASS: homepage returns HTTP 200", flush=True)
+          with urlopen(base + "/api/config", timeout=10) as response:
+              payload = json.load(response)
+          assert set(payload) == {"site", "app", "film_formats", "film_brands"}, "API config contract changed"
+          print("PASS: API config contract", flush=True)
+          with urlopen(Request(base + "/", method="HEAD"), timeout=10) as response:
+              assert response.headers.get("X-Content-Type-Options") == "nosniff", "Missing nosniff header"
+          print("PASS: HTTP security header", flush=True)
+          PYTHON
+      - name: Validate non-root user and read-only filesystem
+        env:
+          IMAGE: film-calculator:ci
+          DOMAIN: localhost
+        run: docker compose -p film-calculator -f deployment/compose.production.yml exec -T film-calculator python - < scripts/check_container_security.py
+      - name: Show smoke-test diagnostics on failure
+        if: failure()
+        env:
+          IMAGE: film-calculator:ci
+          DOMAIN: localhost
+        run: |
+          docker compose -p film-calculator -f deployment/compose.production.yml ps --all
+          docker compose -p film-calculator -f deployment/compose.production.yml logs --tail 50
       - name: Stop test container
         if: always()
         env:

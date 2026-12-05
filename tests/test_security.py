@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import unittest
 
 from app import app
@@ -49,6 +52,28 @@ class SecurityRegressionTests(unittest.TestCase):
             set(response.get_json()),
             {"site", "app", "film_brands", "film_formats"},
         )
+
+    def test_local_origins_with_production_domain_and_custom_port(self):
+        # Origin settings are captured at import; isolate the configured app
+        # so this test cannot affect other tests' module-level Flask instance.
+        result = subprocess.run(
+            [sys.executable, "-c", """
+from app import app
+client = app.test_client()
+for origin in ("http://localhost", "http://localhost:8080", "https://example.com"):
+    response = client.get("/api/config", headers={"Origin": origin})
+    assert response.status_code == 200, (origin, response.status_code)
+    assert response.headers["Access-Control-Allow-Origin"] == origin
+for origin in ("https://evil.example", "http://localhost:8081"):
+    assert client.get("/api/config", headers={"Origin": origin}).status_code == 403
+"""],
+            env={**os.environ, "DOMAIN": "example.com", "PORT": "8080"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unknown_origins_are_blocked(self):
         response = self.client.get("/api/config", headers={"Origin": "https://evil.example"})

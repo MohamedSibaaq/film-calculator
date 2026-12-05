@@ -13,12 +13,12 @@ The format is inspired by Keep a Changelog and this project follows semantic-sty
 
 ### Security
 - Closed a full security-audit pass on the Caddy migration:
-  - `/api/` is now actually rate-limited (30 req/min/IP) via the `caddy-ratelimit` module — the nginx-era limit had no working equivalent right after the migration; `deploy.sh` now fetches a Caddy build with the module included.
+  - `/api/` rate limiting (30 req/min/IP) requires a reviewed host Caddy build including the `caddy-ratelimit` module. Operators must install and maintain that build separately; the repository does not provision or update host Caddy. `deploy.sh` only prints migration guidance and exits.
   - Added a proper `Strict-Transport-Security` header (Flask and Caddy both), since Caddy's automatic HTTPS never implied HSTS on its own.
   - CSP no longer needs `unsafe-inline` for `script-src`/`style-src` now that all JS/CSS is same-origin, out of `index.html`.
   - `GET`/`HEAD`-only is now enforced in Flask itself, not just at the Caddy edge.
-  - Dev-only CORS origin now derives from `PORT` instead of a hardcoded `:5000`.
-  - `Dockerfile` base image pinned by digest, not just the `3.13-slim` tag.
+  - Local development CORS allows both `http://localhost` and the localhost origin using the configured `PORT`, including when `DOMAIN` is a production hostname.
+  - `Dockerfile` uses a digest-pinned Python 3.14 Alpine base and installs available OS security patches during CI builds.
   - The Caddy systemd env override file is now `chmod 600`.
 - Hardened Flask response headers with CSP, COOP, and CORP defaults for direct app traffic and defence-in-depth behind nginx.
 - Added trusted reverse-proxy handling (`ProxyFix`) and capped request body size to reduce header spoofing and oversized request risk.
