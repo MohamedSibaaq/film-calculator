@@ -65,7 +65,7 @@ The stack includes a practical hardening baseline aligned to common controls fro
 Implemented controls in this repository:
 - Strict security headers set by Flask directly (CSP with no `unsafe-inline`, HSTS, COOP, CORP, anti-MIME sniffing), applied a second time at the Caddy edge (defence-in-depth) — see [`Caddyfile`](Caddyfile). All JS/CSS ships as same-origin files (`assets/app.js`, `assets/styles.css`), not inline, so the CSP doesn't need to weaken itself to allow them.
 - `GET`/`HEAD` method allowlisting enforced at both the Flask and Caddy layers (not just one), and a small request body cap (16KB) enforced at both.
-- `/api/` is rate-limited to 30 req/min per IP at the Caddy edge via the [`caddy-ratelimit`](https://github.com/mholt/caddy-ratelimit) module — `deploy.sh` fetches a Caddy build with it included automatically.
+- `/api/` is rate-limited to 30 req/min per IP at the Caddy edge via the [`caddy-ratelimit`](https://github.com/mholt/caddy-ratelimit) module — configure and maintain this module on the host.
 - Reverse-proxy trust controls in Flask (`ProxyFix`) and explicit forwarded headers.
 - Container least privilege: non-root app user, dropped Linux capabilities, and `no-new-privileges`.
 - Read-only root filesystem for the Flask container with writable `tmpfs` only.
@@ -87,87 +87,11 @@ For HTTPS deployments, verify TLS and headers externally with SSL Labs and Mozil
 
 This app is designed to sit behind **Caddy running directly on the host** (not in a container), so one Caddy instance can reverse-proxy this app plus any number of other services, each with automatic HTTPS and no manual certificate handling.
 
-### Automated (Ubuntu)
+GitHub Actions tests and scans pull requests and migration branches. Only a successful run on `main` publishes to GHCR and deploys through the protected `production` environment. Weekly runs check for newly disclosed vulnerabilities without deploying.
 
-[`deploy.sh`](deploy.sh) does steps 1–4 below for you on a fresh Ubuntu server: installs Docker and Caddy if missing, starts the app container, and wires this repo's [`Caddyfile`](Caddyfile) into `/etc/caddy/Caddyfile`. It's idempotent — safe to re-run after `git pull` to redeploy.
+Production runs a prebuilt image pinned by digest. The restricted server key can only request an image from the configured GHCR repository; it cannot upload files or run an interactive shell. Caddy remains a separately managed host service.
 
-```bash
-rsync -av --exclude='.git' ./ user@<ip-address>:/opt/film-calculator/
-ssh user@<ip-address>
-cd /opt/film-calculator
-sudo ./deploy.sh          # first run creates .env from .env.example and exits — edit DOMAIN
-sudo ./deploy.sh          # second run does the actual deployment
-```
-
-The steps below are what the script automates, kept here as reference and for manual/non-Ubuntu setups.
-
-### 1 — Copy files to your server
-
-```bash
-rsync -av --exclude='.git' ./ user@<ip-address>:/opt/film-calculator/
-```
-
-### 2 — Open firewall ports
-
-```bash
-# ufw (Ubuntu/Debian)
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-```
-
-### 3 — Start the app container
-
-```bash
-ssh user@<ip-address>
-cd /opt/film-calculator
-cp .env.example .env   # set DOMAIN and PORT
-docker compose up -d --build
-```
-
-This publishes the app on `127.0.0.1:${PORT}` only — nothing is reachable from outside the host until Caddy is set up below.
-
-### 4 — Install and configure Caddy on the host
-
-Install Caddy: <https://caddyserver.com/docs/install>
-
-Create `/etc/caddy/Caddyfile` on the host:
-
-```caddyfile
-{
-    email you@example.com
-}
-
-import /opt/*/Caddyfile
-```
-
-This app ships its own site block at [`Caddyfile`](Caddyfile), which the glob above picks up automatically once the repo is deployed to `/opt/film-calculator/`. It reverse-proxies `${FILM_CALCULATOR_DOMAIN}` to `127.0.0.1:${FILM_CALCULATOR_PORT}` and reapplies the same security headers as Flask.
-
-Caddy reads `FILM_CALCULATOR_DOMAIN`/`FILM_CALCULATOR_PORT` (not generic `DOMAIN`/`PORT`) from its process environment. That prefix matters: every drop-in file under `caddy.service.d/` merges into **one shared environment for the single Caddy service** — if a second app's override also defined plain `DOMAIN`/`PORT`, whichever file sorts last would silently clobber the other app's values. Give every app its own override with its own prefixed names, values baked in literally:
-
-```bash
-cd /opt/film-calculator
-set -a; source .env; set +a   # loads DOMAIN and PORT into this shell
-
-sudo mkdir -p /etc/systemd/system/caddy.service.d
-sudo tee /etc/systemd/system/caddy.service.d/film-calculator.conf <<EOF
-[Service]
-Environment=FILM_CALCULATOR_DOMAIN=$DOMAIN
-Environment=FILM_CALCULATOR_PORT=$PORT
-EOF
-sudo chmod 600 /etc/systemd/system/caddy.service.d/film-calculator.conf
-sudo systemctl daemon-reload
-# restart, not reload: Caddy only picks up new/changed environment
-# variables for a freshly started process, not on a config reload.
-sudo systemctl restart caddy
-```
-
-Caddy automatically obtains and renews a Let's Encrypt certificate for `${FILM_CALCULATOR_DOMAIN}` (i.e. your app's `DOMAIN`) the first time it starts serving that site — no certbot, no cert volumes, no renewal cron job.
-
-The app is now live at `https://filmcalculator.tahlil.solutions/`.
-
-### 5 — Adding another service later
-
-Deploy the other app to its own directory under `/opt/`, e.g. `/opt/fiyavalhu-web/`, with its own `Caddyfile` snippet (its own domain and its own `reverse_proxy` target). The `import /opt/*/Caddyfile` line already picks it up — just `sudo systemctl reload caddy` after deploying it. No changes are needed to this repo or to the shared host Caddyfile.
+See [deployment setup](deployment/README.md) for installation, environment secrets, migration and cleanup. The ignored `redeployment/` folder is reserved for private operator notes and credentials. Never put server details in workflows or public issue comments.
 
 ## Roadmap
 

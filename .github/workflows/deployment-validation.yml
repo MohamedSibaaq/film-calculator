@@ -1,236 +1,204 @@
-name: Deployment Validation and Compliance
+name: Validate, scan, publish and deploy
 
 on:
-  push:
-    branches:
-      - main
-      - master
   pull_request:
+  push:
+    branches: [main, migrate-nginx-to-caddy, 'ci/**']
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
 
 permissions:
   contents: read
-  security-events: write
 
-env:
-  IMAGE_NAME: film-calculator-ci
-  TEST_DOMAIN: localhost
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  app-validation:
-    name: App tests and config validation
-    runs-on: ubuntu-latest
-
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.13"
-          cache: pip
-
-      - name: Install runtime dependencies
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - run: pip install --require-hashes -r requirements.txt
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1
+      - run: python -m unittest discover -s tests
+      - run: python tests/validate_config.py
+      - run: python -m py_compile app.py
+      - run: python scripts/audit_dependencies.py
+      - run: bandit -r app.py scripts -ll
+      - name: Validate deployment scripts
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          bash -n deployment/deploy-image.sh deployment/ssh-command.sh deployment/cleanup-legacy.sh
+          shellcheck deployment/*.sh
 
-      - name: Compile Python source
-        run: python -m py_compile app.py
+  repository-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan tracked checkout for secrets (all severities)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '1'
+          cache: 'false'
+      - name: Scan dependencies and infrastructure
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          cache: 'false'
 
-      - name: Run security regression tests
-        run: python -m unittest discover -s tests
-
-      - name: Validate YAML configuration schema
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import yaml
-
-          config = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
-          required_top_level = {"site", "app", "film_formats", "film_brands"}
-          missing = required_top_level - set(config)
-          assert not missing, f"Missing top-level config keys: {sorted(missing)}"
-
-          assert isinstance(config["app"].get("max_rolls"), int)
-          assert isinstance(config["app"].get("default_rolls"), int)
-          assert config["app"]["default_rolls"] <= config["app"]["max_rolls"]
-
-          format_values = set()
-          for item in config["film_formats"]:
-              assert item["label"]
-              assert item["value"] not in format_values, f"Duplicate format value: {item['value']}"
-              format_values.add(item["value"])
-              assert item["area_sqmm"] > 0
-
-          allowed_types = {"color", "bw", "slide"}
-          for brand in config["film_brands"]:
-              assert brand["brand"]
-              assert brand["films"], f"{brand['brand']} has no films"
-              for film in brand["films"]:
-                  assert film["name"]
-                  assert isinstance(film["iso"], int) and film["iso"] > 0
-                  assert film["type"] in allowed_types, f"Unexpected film type: {film['type']}"
-          PY
-
-      - name: Validate Flask endpoints and OWASP security controls
+  build:
+    needs: [validate, repository-scan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build once
+        run: docker build --pull --tag film-calculator:ci .
+      - name: Report all HIGH and CRITICAL image vulnerabilities, including unfixed
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: film-calculator:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+          cache: 'false'
+      - name: Scan image vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: film-calculator:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          cache: 'false'
+      - name: Scan image secrets at every severity
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: film-calculator:ci
+          scanners: secret
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '1'
+          cache: 'false'
+      - name: Smoke test production container
         env:
+          IMAGE: film-calculator:ci
           DOMAIN: localhost
+          PORT: '5000'
         run: |
-          python - <<'PY'
-          from app import app
-
-          client = app.test_client()
-
-          index = client.get("/")
-          assert index.status_code == 200
-          assert index.headers["X-Content-Type-Options"] == "nosniff"
-          assert index.headers["X-Frame-Options"] == "DENY"
-          assert index.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
-          assert "geolocation=()" in index.headers["Permissions-Policy"]
-
-          config = client.get("/api/config", headers={"Origin": "http://localhost"})
-          assert config.status_code == 200
-          assert config.headers["Access-Control-Allow-Origin"] == "http://localhost"
-          assert config.headers["Cache-Control"] == "no-store"
-          assert config.headers["X-Robots-Tag"] == "noindex, nofollow"
-          payload = config.get_json()
-          assert set(payload) == {"site", "app", "film_brands", "film_formats"}
-
-          blocked = client.get("/api/config", headers={"Origin": "https://evil.example"})
-          assert blocked.status_code == 403
-          PY
-
-  nist-owasp-cis-static-checks:
-    name: NIST, OWASP, and CIS static checks
-    runs-on: ubuntu-latest
-    needs: app-validation
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-          cache: pip
-
-      - name: Install security validation tools
-        run: |
-          python -m pip install --upgrade pip
-          pip install bandit pip-audit yamllint
-
-      - name: NIST RA-5 and OWASP dependency audit
-        run: pip-audit -r requirements.txt
-
-      - name: OWASP A03/A05 source security scan
-        run: bandit -r app.py -ll
-
-      - name: CIS configuration linting
-        run: yamllint -d relaxed config.yaml docker-compose.yml .github/workflows/deployment-validation.yml
-
-      - name: OWASP Semgrep rules
-        uses: semgrep/semgrep-action@v1
-        with:
-          config: p/owasp-top-ten
-
-      - name: Dockerfile CIS and NIST hardening checks
-        uses: bridgecrewio/checkov-action@v12
-        with:
-          file: Dockerfile
-          framework: dockerfile
-          quiet: true
-
-      - name: Docker Compose CIS and NIST hardening checks
-        uses: bridgecrewio/checkov-action@v12
-        with:
-          file: docker-compose.yml
-          framework: yaml
-          quiet: true
-
-  deployment-smoke-test:
-    name: Build and validate Docker deployment
-    runs-on: ubuntu-latest
-    needs: nist-owasp-cis-static-checks
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Prepare CI environment file
-        run: |
-          cp .env.example .env
-          sed -i "s/^DOMAIN=.*/DOMAIN=${TEST_DOMAIN}/" .env
-          sed -i "s/^SERVER_IP=.*/SERVER_IP=127.0.0.1/" .env
-          sed -i "s/^PORT=.*/PORT=5000/" .env
-
-      - name: Build application image
-        run: docker build --tag "${IMAGE_NAME}:${GITHUB_SHA}" .
-
-      - name: Run Trivy image scan for NIST, OWASP, and CIS findings
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
-          format: table
-          severity: CRITICAL,HIGH
-          vuln-type: os,library
-          scanners: vuln,secret,misconfig
-          exit-code: "1"
-
-      - name: Start Docker Compose deployment
-        run: docker compose up --build --detach
-
-      - name: Wait for app endpoint
-        run: |
-          for attempt in {1..30}; do
-            if curl --fail --silent --show-error http://localhost:5000/ > /tmp/film-calculator.html; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose ps
-          docker compose logs
-          exit 1
-
-      - name: Validate deployed HTTP security headers
-        run: |
-          curl --fail --silent --show-error --head http://localhost:5000/ | tee /tmp/headers.txt
-          grep -qi '^X-Frame-Options: DENY' /tmp/headers.txt
-          grep -qi '^X-Content-Type-Options: nosniff' /tmp/headers.txt
-          grep -qi '^Referrer-Policy: strict-origin-when-cross-origin' /tmp/headers.txt
-          grep -qi '^Permissions-Policy: geolocation=(), microphone=(), camera=()' /tmp/headers.txt
-          grep -qi "script-src-attr 'none'" /tmp/headers.txt
-
-      - name: Validate deployed API response
-        run: |
-          curl --fail --silent --show-error http://localhost:5000/api/config | python -m json.tool > /tmp/config.json
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          payload = json.loads(Path("/tmp/config.json").read_text(encoding="utf-8"))
-          assert set(payload) == {"site", "app", "film_brands", "film_formats"}
-          assert payload["app"]["max_rolls"] >= payload["app"]["default_rolls"]
-          assert payload["film_brands"]
-          assert payload["film_formats"]
-          PY
-
-      - name: Verify CIS container runtime posture
-        run: |
-          app_user="$(docker compose exec -T film-calculator id -u)"
-          test "${app_user}" != "0"
-          docker compose exec -T film-calculator test -r /app/config.yaml
-          docker compose exec -T film-calculator test ! -w /app/config.yaml
-
-      - name: Show deployment logs on failure
-        if: failure()
-        run: docker compose logs
-
-      - name: Stop Docker Compose deployment
+          docker compose -p film-calculator -f deployment/compose.production.yml up -d --wait --wait-timeout 120 --pull never
+          curl --fail --silent http://127.0.0.1:5000/ > /dev/null
+          curl --fail --silent http://127.0.0.1:5000/api/config | python3 -c 'import json,sys; assert set(json.load(sys.stdin)) == {"site", "app", "film_formats", "film_brands"}'
+          curl --silent --head http://127.0.0.1:5000/ | grep -qi 'X-Content-Type-Options: nosniff'
+          test "$(docker compose -p film-calculator -f deployment/compose.production.yml exec -T film-calculator id -u)" != '0'
+          docker compose -p film-calculator -f deployment/compose.production.yml exec -T film-calculator test ! -w /app/config.yaml
+      - name: Stop test container
         if: always()
-        run: docker compose down --volumes --remove-orphans
+        env:
+          IMAGE: film-calculator:ci
+          DOMAIN: localhost
+        run: docker compose -p film-calculator -f deployment/compose.production.yml down --volumes
+      - name: Export exactly the scanned image
+        if: github.event_name != 'pull_request' && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+        run: docker save film-calculator:ci -o /tmp/image.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request' && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+        with:
+          name: scanned-image
+          path: /tmp/image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request' && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-image
+          path: /tmp/scanned
+      - name: Publish scanned image for this run
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load -i /tmp/scanned/image.tar
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io > /dev/null 2>&1' EXIT
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag film-calculator:ci "$image:$tag"
+          docker push "$image:$tag"
+          digest="$(docker image inspect "$image:$tag" --format '{{index .RepoDigests 0}}')"
+          [[ "$digest" =~ ^ghcr.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]
+          printf 'image=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    permissions: {}
+    concurrency:
+      group: film-calculator-production
+      cancel-in-progress: false
+    steps:
+      # No checkout or third-party actions in the job holding the SSH key.
+      - name: Request restricted deployment
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${DEPLOY_KEY:?}" "${KNOWN_HOSTS:?}"
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "${DEPLOY_PORT:-22}" =~ ^[0-9]{1,5}$ ]]
+          keydir="$(mktemp -d)"
+          trap 'rm -rf "$keydir"' EXIT
+          chmod 700 "$keydir"
+          printf '%s\n' "$DEPLOY_KEY" > "$keydir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$keydir/known_hosts"
+          chmod 600 "$keydir/key" "$keydir/known_hosts"
+          ssh -T -p "${DEPLOY_PORT:-22}" -i "$keydir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$keydir/known_hosts" -o ConnectTimeout=15 \
+            -o LogLevel=ERROR "$DEPLOY_USER@$DEPLOY_HOST" "$IMAGE"

@@ -26,3 +26,14 @@ Thumbs.db
 # Local planning notes
 suggestions.md
 reddit-post.md
+
+# Private migration runbooks, server settings, SSH credentials and backups
+/redeployment/
+*.pem
+*.key
+*.pub
+id_ed25519*
+id_rsa*
+known_hosts*
+*.tar
+*.tar.gz

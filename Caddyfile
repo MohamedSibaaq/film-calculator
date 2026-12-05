@@ -10,15 +10,13 @@
 #
 # This snippet's rate_limit directive needs Caddy built with the
 # third-party caddy-ratelimit module (github.com/mholt/caddy-ratelimit) —
-# deploy.sh fetches such a build automatically via Caddy's own build API
-# (https://caddyserver.com/api/download), so a plain `apt install caddy`
-# is not enough on its own if you're wiring this up by hand.
+# provision a reviewed, current build with this module on the host (see
+# deployment/README.md). A plain `apt install caddy` does not include it.
 #
 # Host setup (once):
 #   1. Install Caddy on the server: https://caddyserver.com/docs/install
-#      — then swap the binary for a build that includes caddy-ratelimit:
-#        curl -o /usr/bin/caddy 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com/mholt/caddy-ratelimit'
-#        chmod 755 /usr/bin/caddy && systemctl restart caddy
+#      — use a reviewed build including caddy-ratelimit; keep the core
+#        and module versions current and validate before restarting.
 #   2. Create /etc/caddy/Caddyfile with:
 #
 #        {
@@ -27,8 +25,8 @@
 #
 #        import /opt/*/Caddyfile
 #
-#   3. Deploy this repo to /opt/film-calculator/ (see README) so this file
-#      lands at /opt/film-calculator/Caddyfile, matching the glob above.
+#   3. Install this snippet root-owned at /opt/film-calculator/Caddyfile.
+#      No source checkout is needed; see deployment/README.md.
 #   4. Export FILM_CALCULATOR_DOMAIN and FILM_CALCULATOR_PORT for the caddy
 #      process, e.g. in /etc/systemd/system/caddy.service.d/film-calculator.conf:
 #        [Service]
@@ -43,8 +41,8 @@
 #      (restart, not reload — Caddy only picks up new/changed environment
 #      variables for a freshly started process, not on a config reload)
 #
-# Adding another service later: drop its repo under /opt/<name>/ with its
-# own Caddyfile snippet (own domain, own reverse_proxy target port, and its
+# Adding another service later: install a root-owned /opt/<name>/Caddyfile
+# snippet (own domain, own reverse_proxy target port, and its
 # own uniquely-prefixed env var names) and restart Caddy — no changes
 # needed here.
 
@@ -98,7 +96,7 @@
 
         # Rate-limit /api/ the way nginx's limit_req did (30 req/min per
         # IP). Requires the caddy-ratelimit module — see the file header
-        # comment above; deploy.sh fetches a build with it included.
+        # comment above and deployment/README.md.
         rate_limit @api {
             zone api {
                 key {remote_host}

@@ -1,0 +1,33 @@
+version: 2
+
+# One consolidated version-update PR across all package managers.
+multi-ecosystem-groups:
+  maintenance:
+    schedule:
+      interval: weekly
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    patterns: ['*']
+    multi-ecosystem-group: maintenance
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+  - package-ecosystem: pip
+    directory: /
+    patterns: ['*']
+    multi-ecosystem-group: maintenance
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+  - package-ecosystem: docker
+    directory: /
+    patterns: ['*']
+    multi-ecosystem-group: maintenance
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
