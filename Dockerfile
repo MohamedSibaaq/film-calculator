@@ -1,4 +1,5 @@
-FROM python:3.13-slim
+# Pin the Python runtime; apply Alpine security patches during each CI build.
+FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
   PYTHONUNBUFFERED=1 \
@@ -6,14 +7,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
   PIP_NO_CACHE_DIR=1
 
 # Create a non-root user for security
-RUN addgroup --system appgroup \
- && adduser  --system --ingroup appgroup appuser
+RUN apk upgrade --no-cache \
+ && addgroup -S appgroup \
+ && adduser -S -G appgroup appuser
 
 WORKDIR /app
 
 # Install dependencies first (layer cached separately from source)
 COPY requirements.txt .
-RUN pip install --no-compile -r requirements.txt
+# Installation tools and their vendored libraries are unnecessary at runtime.
+RUN pip install --no-compile --only-binary=:all: --require-hashes -r requirements.txt \
+ && python -m pip uninstall --yes pip setuptools wheel \
+ && rm -rf /usr/local/lib/python3.14/ensurepip
 
 # Copy only runtime files into the image. Deployment secrets, source control
 # metadata, CI files, and local notes stay out of the container filesystem.

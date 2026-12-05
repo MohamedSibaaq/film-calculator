@@ -3,15 +3,6 @@
 .env.*
 !.env.example
 
-# SSL certificates — private keys must never be committed
-nginx/certs/
-
-# Generated nginx config (built from nginx.conf.template — contains real domain)
-nginx/nginx.conf
-
-# Certbot output
-certbot/
-
 # Python
 __pycache__/
 *.py[cod]
@@ -35,3 +26,14 @@ Thumbs.db
 # Local planning notes
 suggestions.md
 reddit-post.md
+
+# Private migration runbooks, server settings, SSH credentials and backups
+/redeployment/
+*.pem
+*.key
+*.pub
+id_ed25519*
+id_rsa*
+known_hosts*
+*.tar
+*.tar.gz

@@ -51,7 +51,7 @@ film_formats:
 docker compose up --build
 ```
 
-Open `http://localhost` — nginx proxies to Flask on the internal network; port 5000 is never exposed to the host.
+Open `http://localhost:5000` — the container is bound to loopback only (`127.0.0.1:5000`) and is meant to sit behind a reverse proxy (see [Cloud deployment](#cloud-deployment)); it's never exposed on a public interface directly.
 
 Edit `config.yaml` and refresh; the volume mount means no rebuild is needed.
 
@@ -60,100 +60,38 @@ Edit `config.yaml` and refresh; the volume mount means no rebuild is needed.
 The stack includes a practical hardening baseline aligned to common controls from:
 - NIST SP 800-53 (secure transport and boundary protection)
 - OWASP ASVS / Top 10 (secure headers, input/request constraints, least privilege)
-- CIS Docker and CIS NGINX guidance (container isolation and safer defaults)
+- CIS Docker guidance (container isolation and safer defaults)
 
 Implemented controls in this repository:
-- Strict security headers at both Flask and nginx layers (defence-in-depth), including CSP, HSTS (HTTPS mode), COOP, CORP, and anti-MIME sniffing.
-- API abuse controls with nginx rate limiting plus `GET`/`HEAD` method allowlisting.
-- Request size and timeout limits to reduce DoS/resource-exhaustion exposure.
+- Strict security headers set by Flask directly (CSP with no `unsafe-inline`, HSTS, COOP, CORP, anti-MIME sniffing), applied a second time at the Caddy edge (defence-in-depth) — see [`Caddyfile`](Caddyfile). All JS/CSS ships as same-origin files (`assets/app.js`, `assets/styles.css`), not inline, so the CSP doesn't need to weaken itself to allow them.
+- `GET`/`HEAD` method allowlisting enforced at both the Flask and Caddy layers (not just one), and a small request body cap (16KB) enforced at both.
+- `/api/` is rate-limited to 30 req/min per IP at the Caddy edge via the [`caddy-ratelimit`](https://github.com/mholt/caddy-ratelimit) module — configure and maintain this module on the host.
 - Reverse-proxy trust controls in Flask (`ProxyFix`) and explicit forwarded headers.
 - Container least privilege: non-root app user, dropped Linux capabilities, and `no-new-privileges`.
 - Read-only root filesystem for the Flask container with writable `tmpfs` only.
+- The app container is bound to `127.0.0.1` only — reachable exclusively through the host's Caddy reverse proxy, never directly from the network.
+- Base image pinned by digest, not just a floating tag — see [`Dockerfile`](Dockerfile).
 
 Quick verification commands:
 
 ```bash
 docker compose config
 docker compose up -d --build
-curl -I http://localhost
-curl -I http://localhost/api/config
+curl -I http://localhost:5000
+curl -I http://localhost:5000/api/config
 ```
 
 For HTTPS deployments, verify TLS and headers externally with SSL Labs and Mozilla Observatory.
 
 ## Cloud deployment
 
-### 1 — Copy files to your server
+This app is designed to sit behind **Caddy running directly on the host** (not in a container), so one Caddy instance can reverse-proxy this app plus any number of other services, each with automatic HTTPS and no manual certificate handling.
 
-```bash
-rsync -av --exclude='.git' ./ user@<ip-address>:/opt/film-calculator/
-```
+GitHub Actions tests and scans pull requests and migration branches. Only a successful run on `main` publishes to GHCR and deploys through the protected `production` environment. Weekly runs check for newly disclosed vulnerabilities without deploying.
 
-### 2 — Open firewall ports
+Production runs a prebuilt image pinned by digest. The restricted server key can only request an image from the configured GHCR repository; it cannot upload files or run an interactive shell. Caddy remains a separately managed host service.
 
-```bash
-# ufw (Ubuntu/Debian)
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-```
-
-### 3 — Deploy
-
-```bash
-ssh user@<ip-address>
-cd /opt/film-calculator
-docker compose up -d --build
-```
-
-The app is now live at `https://filmcalculator.tahlil.solutions/`.
-
----
-
-### 4 — Add a domain + HTTPS (Let's Encrypt)
-
-**Get a certificate** (run once on the host — stop nginx first so port 80 is free):
-
-```bash
-docker compose stop nginx
-sudo apt install certbot          # or: snap install --classic certbot
-sudo certbot certonly --standalone -d 'your-website-url'
-docker compose start nginx
-```
-
-Certbot writes certs to `/etc/letsencrypt/live/your-website-url/`.
-
-**Wire the certs into nginx:**
-
-Create `nginx/certs/` and symlink (or copy) the files:
-
-```bash
-mkdir -p nginx/certs
-sudo ln -sf /etc/letsencrypt/live/your-website-url/fullchain.pem  nginx/certs/fullchain.pem
-sudo ln -sf /etc/letsencrypt/live/your-website-url/privkey.pem    nginx/certs/privkey.pem
-```
-
-**Edit [`nginx/nginx.conf`](nginx/nginx.conf):**
-
-1. In the `server` block on port 80, replace the two `location` blocks with:
-   ```nginx
-   return 301 https://$host$request_uri;
-   ```
-2. Uncomment the entire `# ── HTTPS ──` server block — `${DOMAIN}` is already set; it will be substituted from `.env` at startup
-
-**Uncomment the certs volume** in [`docker-compose.yml`](docker-compose.yml):
-```yaml
-      - ./nginx/certs:/etc/nginx/certs:ro
-```
-
-**Redeploy:**
-```bash
-docker compose up -d --force-recreate nginx
-```
-
-**Auto-renew** (add to root crontab):
-```
-0 3 * * * certbot renew --quiet && docker compose -f /opt/film-calculator/docker-compose.yml restart nginx
-```
+See [deployment setup](deployment/README.md) for installation, environment secrets, migration and cleanup. The ignored `redeployment/` folder is reserved for private operator notes and credentials. Never put server details in workflows or public issue comments.
 
 ## Roadmap
 

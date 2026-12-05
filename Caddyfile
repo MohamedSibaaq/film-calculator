@@ -1,0 +1,112 @@
+# Per-app Caddy site block for film-calculator.
+#
+# This is NOT a standalone Caddy config — it's a snippet meant to be
+# `import`-ed by one shared Caddyfile that lives on the host, alongside
+# other apps' own snippets. That's what makes it easy to add more
+# reverse-proxied services later: each app repo ships a file like this one,
+# and the host Caddyfile just imports every app's file. Caddy handles ACME
+# (Let's Encrypt) automatically per site block, so there's no certbot step
+# and no cert volume to wire up.
+#
+# This snippet's rate_limit directive needs Caddy built with the
+# third-party caddy-ratelimit module (github.com/mholt/caddy-ratelimit) —
+# provision a reviewed, current build with this module on the host (see
+# deployment/README.md). A plain `apt install caddy` does not include it.
+#
+# Host setup (once):
+#   1. Install Caddy on the server: https://caddyserver.com/docs/install
+#      — use a reviewed build including caddy-ratelimit; keep the core
+#        and module versions current and validate before restarting.
+#   2. Create /etc/caddy/Caddyfile with:
+#
+#        {
+#            email you@example.com
+#        }
+#
+#        import /opt/*/Caddyfile
+#
+#   3. Install this snippet root-owned at /opt/film-calculator/Caddyfile.
+#      No source checkout is needed; see deployment/README.md.
+#   4. Export FILM_CALCULATOR_DOMAIN and FILM_CALCULATOR_PORT for the caddy
+#      process, e.g. in /etc/systemd/system/caddy.service.d/film-calculator.conf:
+#        [Service]
+#        Environment=FILM_CALCULATOR_DOMAIN=yourdomain.com
+#        Environment=FILM_CALCULATOR_PORT=5000
+#      Deliberately app-prefixed, not a generic DOMAIN/PORT: every drop-in
+#      file under caddy.service.d/ contributes to ONE shared process
+#      environment for the single Caddy service, so a second app reusing
+#      generic names would silently clobber this app's values (whichever
+#      drop-in file sorts last wins). Give every app its own prefixed names.
+#   5. sudo systemctl daemon-reload && sudo systemctl restart caddy
+#      (restart, not reload — Caddy only picks up new/changed environment
+#      variables for a freshly started process, not on a config reload)
+#
+# Adding another service later: install a root-owned /opt/<name>/Caddyfile
+# snippet (own domain, own reverse_proxy target port, and its
+# own uniquely-prefixed env var names) and restart Caddy — no changes
+# needed here.
+
+{$FILM_CALCULATOR_DOMAIN} {
+    encode gzip
+
+    # Wrapped in `route` so these directives run in the literal order written
+    # below, instead of Caddy's default directive-priority ordering — which
+    # would otherwise run reverse_proxy (unmatched, so it always fires and
+    # terminates the chain) *before* the method-check `respond` below,
+    # silently defeating the GET/HEAD-only restriction.
+    route {
+        header {
+            # Security headers (OWASP A05 / NIST SP 800-53 SC-8). Flask
+            # already sets these too (defence-in-depth); keeping them here
+            # as well means they're present even for responses Caddy serves
+            # without hitting the app (e.g. its own error pages).
+            X-Frame-Options                   "DENY"
+            X-Content-Type-Options            "nosniff"
+            Referrer-Policy                   "strict-origin-when-cross-origin"
+            Permissions-Policy                "geolocation=(), microphone=(), camera=()"
+            X-Permitted-Cross-Domain-Policies "none"
+            Cross-Origin-Opener-Policy        "same-origin"
+            Cross-Origin-Resource-Policy      "same-origin"
+            # No 'unsafe-inline': all JS/CSS live in assets/app.js and
+            # assets/styles.css (same-origin, covered by 'self').
+            Content-Security-Policy           "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; img-src 'self' data: https://logo.clearbit.com; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests"
+            # Automatic HTTPS doesn't imply HSTS — Caddy never sets this on
+            # its own. No `preload`: that's a near-permanent opt-in to
+            # browsers' hardcoded preload list, worth doing deliberately at
+            # https://hstspreload.org once this domain is confirmed
+            # HTTPS-only for good, not baked in unilaterally here.
+            Strict-Transport-Security         "max-age=63072000; includeSubDomains"
+            # Don't advertise the server software/version.
+            -Server
+        }
+
+        # Only GET/HEAD are needed anywhere on this site.
+        @disallowedMethod not method GET HEAD
+        respond @disallowedMethod 405
+
+        request_body {
+            max_size 16KB
+        }
+
+        @api path /api/*
+        header @api {
+            Cache-Control "no-store"
+            X-Robots-Tag  "noindex, nofollow"
+        }
+
+        # Rate-limit /api/ the way nginx's limit_req did (30 req/min per
+        # IP). Requires the caddy-ratelimit module — see the file header
+        # comment above and deployment/README.md.
+        rate_limit @api {
+            zone api {
+                key {remote_host}
+                events 30
+                window 1m
+            }
+        }
+
+        reverse_proxy 127.0.0.1:{$FILM_CALCULATOR_PORT} {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+}

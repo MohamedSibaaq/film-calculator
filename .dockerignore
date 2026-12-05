@@ -13,7 +13,23 @@ __pycache__
 venv/
 node_modules/
 tests/
-nginx/
+Caddyfile
+deploy.sh
 CHANGELOG.md
 reddit-post.md
 suggestions.md
+
+# Operational material never belongs in application images
+redeployment/
+deployment/
+*.pem
+*.key
+*.pub
+id_ed25519*
+id_rsa*
+known_hosts*
+*.tar
+*.tar.gz
+.cache/
+
+scripts/
